@@ -2,6 +2,16 @@
 
 Et rent Python 3-prosjekt (kun standardbiblioteket + `tkinter`) der **alt** er rendret i ren 7-bits ASCII i mørk nattmodus: en storby på **32 × 32 = 1 024 unike 3D-bygninger**, **120+ innbyggere**, 3D-interiører med flere etasjer i alle bygninger, **HP-system**, blankt **3D ASCII-sverd** — og nå et **10x Super Sverd-virvelangrep** som raserer alle bygningene rundt deg til 3D-ruiner som du ikke lenger kan gå inn i!
 
+## Bilder
+
+<img width="959" height="560" alt="image" src="https://github.com/user-attachments/assets/17753aee-8aa8-4641-916a-57b8db91d9ae" />
+<img width="959" height="551" alt="image" src="https://github.com/user-attachments/assets/a2ff0c40-47b3-4c30-96ce-71f3f65e6748" />
+<img width="959" height="554" alt="image" src="https://github.com/user-attachments/assets/607cbe50-0370-4e37-b825-33498c70f6d8" />
+<img width="959" height="551" alt="image" src="https://github.com/user-attachments/assets/8444aafe-ada9-48c1-9dd9-48e42b6d6794" />
+<img width="959" height="563" alt="image" src="https://github.com/user-attachments/assets/213c510c-521b-4a1b-8651-3705b2228691" />
+<img width="959" height="552" alt="image" src="https://github.com/user-attachments/assets/962a2a22-d654-4320-9c24-8861476b84bf" />
+
+
 ## Nytt i v2: 10x Super Sverd-virvelangrep (`X` / `V` / Høyreklikk)
 
 * **10x kjempesverd i 3D ASCII:** Trykk `X`, `V` eller høyre museklikk for å utløse super-virvelangrepet. Sverdet vokser til **10 ganger vanlig størrelse (13,8 meter langt blad!)** med lysende 360°-virvelbuer, tre fulle rotasjoner og regn av gnister.

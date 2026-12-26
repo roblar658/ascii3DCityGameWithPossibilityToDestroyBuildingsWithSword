@@ -1,0 +1,11 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime render cache
+.cache/
+
+# OS files
+.DS_Store
+Thumbs.db

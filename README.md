@@ -2,7 +2,14 @@
 
 Et rent Python 3-prosjekt (kun standardbiblioteket + `tkinter`) der **alt** er rendret i ren 7-bits ASCII i mørk nattmodus: en storby på **32 × 32 = 1 024 unike 3D-bygninger**, **120+ innbyggere**, 3D-interiører med flere etasjer i alle bygninger, **HP-system**, blankt **3D ASCII-sverd** — og nå et **10x Super Sverd-virvelangrep** som raserer alle bygningene rundt deg til 3D-ruiner som du ikke lenger kan gå inn i!
 
-## Bilder
+##  Bilder (med GDI kalibrering, kun svart/hvit ascii)
+
+<img width="959" height="554" alt="image" src="https://github.com/user-attachments/assets/4eb7ef0a-f45a-4d73-9909-822ecb45aad2" />
+<img width="959" height="566" alt="image" src="https://github.com/user-attachments/assets/7eff7237-9050-4c99-9544-c1e5cb273a64" />
+<img width="959" height="563" alt="image" src="https://github.com/user-attachments/assets/1b8fa706-99ac-4746-a217-1e48a51dfac1" />
+
+
+## Bilder (uten GDI kalibrering, kun svart/hvit ascii)
 
 <img width="959" height="560" alt="image" src="https://github.com/user-attachments/assets/17753aee-8aa8-4641-916a-57b8db91d9ae" />
 <img width="959" height="551" alt="image" src="https://github.com/user-attachments/assets/a2ff0c40-47b3-4c30-96ce-71f3f65e6748" />

@@ -3,6 +3,14 @@
 import math
 from .city_gen import CELL_SIZE, CITY_SIZE, FLOOR_H, GRID_N, ROAD_HALF, SIDEWALK_Y
 from .math3d import clamp01, hash2, norm3, ray_box, ray_cyl_y, smoothstep
+from .micro_color import (
+    MAT_BUILDING,
+    MAT_EMBER,
+    MAT_LIGHT,
+    MAT_NATURE,
+    MAT_SKY,
+    MAT_STREET,
+)
 
 # Lavt maanelys oppe fra sor-ost for tydelige nattkonturer og skygger
 MOON_DIR = norm3(0.52, 0.44, -0.73)
@@ -478,7 +486,11 @@ class ExteriorCityRaytracer:
         return 1.0
 
     def trace_ray_with_depth(self, ox, oy, oz, dx, dy, dz):
-        """2D DDA-raytracing over alle 1 024 bygninger i O(besokte celler)."""
+        lum, depth, _mat = self.trace_ray_full(ox, oy, oz, dx, dy, dz)
+        return lum, depth
+
+    def trace_ray_full(self, ox, oy, oz, dx, dy, dz):
+        """2D DDA-raytracing over alle 1 024 bygninger i O(besokte celler), returnerer (lum, depth, mat_id)."""
         max_t = self.MAX_DIST
         best_t = max_t
         best_hit = None
@@ -571,21 +583,28 @@ class ExteriorCityRaytracer:
                         gz += step_z
 
         if best_hit is None:
-            return self.sky_luminance(dx, dy, dz), max_t
+            slum = self.sky_luminance(dx, dy, dz)
+            mdot = dx * MOON_DIR[0] + dy * MOON_DIR[1] + dz * MOON_DIR[2]
+            smat = MAT_LIGHT if (mdot > 0.9986 or slum > 0.56) else MAT_SKY
+            return slum, max_t, smat
 
         kind, t_hit, nx, ny, nz, b = best_hit
         hx = ox + t_hit * dx
         hy = oy + t_hit * dy
         hz = oz + t_hit * dz
+        mat_id = MAT_BUILDING
 
         if kind == "lamp_glow":
             lum = 1.0
+            mat_id = MAT_LIGHT
         elif kind == "wall":
             alb, sp_k, em, direct = self._shade_facade(b, hx, hy, hz, nx, ny, nz, dx, dy, dz)
             if direct:
                 lum = em
+                mat_id = MAT_LIGHT if em > 0.25 else MAT_SKY
             else:
                 lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, alb, sp_k, em, t_hit, b)
+                mat_id = MAT_BUILDING
         elif kind == "clock":
             # Opplyst takklokke (viser nattid 23:10)
             if nz < -0.5:
@@ -593,6 +612,7 @@ class ExteriorCityRaytracer:
                 if rr <= 0.85:
                     if rr >= 0.70:
                         lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, 0.30, 0.08, 0.0, t_hit, b)
+                        mat_id = MAT_BUILDING
                     else:
                         dial = 0.94 - 0.14 * smoothstep(0.55, 0.70, rr)
                         ang = math.atan2(hy - (b.wall_h + 1.38), hx - b.cx)
@@ -601,47 +621,62 @@ class ExteriorCityRaytracer:
                         if rr < 0.09:
                             dial = 0.06
                         lum = dial
+                        mat_id = MAT_LIGHT
                 else:
                     lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, b.stone_alb + 0.08, 0.05, 0.0, t_hit, b)
+                    mat_id = MAT_BUILDING
             else:
                 lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, b.stone_alb, 0.04, 0.0, t_hit, b)
+                mat_id = MAT_BUILDING
         elif kind == "roof":
             seam = 0.05 if abs((hx * 1.4) - round(hx * 1.4)) < 0.09 else 0.0
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, clamp01(b.roof_alb + seam), 0.18, 0.0, t_hit, b)
+            mat_id = MAT_BUILDING
         elif kind == "cornice":
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, clamp01(b.stone_alb + 0.12), 0.06, 0.0, t_hit, b)
+            mat_id = MAT_BUILDING
         elif kind == "chimney":
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, 0.44, 0.04, 0.0, t_hit, b)
+            mat_id = MAT_BUILDING
         elif kind == "step":
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, 0.64, 0.05, 0.04, t_hit, b)
+            mat_id = MAT_BUILDING
         elif kind == "bench":
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, 0.34, 0.10, 0.0, t_hit, b)
+            mat_id = MAT_NATURE
         elif kind == "planter":
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, 0.58 if ny < 0.5 else 0.18, 0.04, 0.0, t_hit, b)
+            mat_id = MAT_NATURE
         elif kind == "crate":
             plank = -0.05 if abs((hy * 4.5) - round(hy * 4.5)) < 0.10 else 0.0
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, clamp01(0.52 + plank), 0.04, 0.0, t_hit, b)
+            mat_id = MAT_NATURE
         elif kind == "lamp_pole":
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, 0.18, 0.32, 0.0, t_hit, b)
+            mat_id = MAT_STREET
         elif kind == "rubble":
             crumble = 0.10 * math.sin(hx * 3.8 + hz * 4.1) * math.cos(hy * 5.2)
             crack = -0.10 if abs(math.sin((hx + hz) * 2.6)) < 0.12 else 0.0
             alb = clamp01(0.36 + crumble + crack)
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, alb, 0.04, 0.02, t_hit, b)
+            mat_id = MAT_EMBER
         elif kind == "rubble_wall":
             row = math.floor(hy * 2.1)
             mortar = -0.09 if (hy * 2.1 - row) < 0.12 else 0.0
             jagged = 0.07 * math.sin(hx * 2.9 - hz * 2.7)
             alb = clamp01(b.stone_alb * 0.78 + mortar + jagged)
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, alb, 0.03, 0.0, t_hit, b)
+            mat_id = MAT_EMBER
         elif kind == "rubble_ember":
             # Ulmende glod i midten av de raserte murrestene
             glow_p = 0.5 + 0.5 * math.sin(hx * 5.5 + hz * 6.2 + hy * 4.0)
             lum = clamp01(0.42 + 0.52 * glow_p)
+            mat_id = MAT_EMBER
         elif kind == "sidewalk_ruin":
             scorch = 0.12 * math.sin(hx * 1.9 + hz * 2.3)
             alb = clamp01(0.34 + scorch)
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, alb, 0.04, 0.0, t_hit, b)
+            mat_id = MAT_EMBER
         elif kind == "sidewalk":
             if ny > 0.5:
                 gx_t = abs((hx * 0.72) - round(hx * 0.72))
@@ -651,6 +686,7 @@ class ExteriorCityRaytracer:
             else:
                 alb = 0.42
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, alb, 0.06, 0.0, t_hit, b)
+            mat_id = MAT_STREET
         else:
             # Gateplan / asfalt / fotgjengerfelt og veimerker
             lx_m = hx % CELL_SIZE
@@ -670,12 +706,13 @@ class ExteriorCityRaytracer:
             elif 4.4 < dz_road < 6.4 and dx_road < ROAD_HALF - 0.4 and abs(((hx * 0.85) - math.floor(hx * 0.85)) - 0.5) < 0.24:
                 alb = 0.62
             lum = self._shade_night_lit(hx, hy, hz, nx, ny, nz, dx, dy, dz, clamp01(alb), 0.10, 0.0, t_hit, None)
+            mat_id = MAT_STREET
 
         # Mork, atmosfaerisk storbyskygge / nattdis (sterke lyskilder skinner tydeligere gjennom nattdisen)
         fog_scale = 0.0045 if (kind == "lamp_glow" or lum > 0.72) else 0.0110
         fog_amt = 1.0 - math.exp(-t_hit * fog_scale)
         haze = 0.095
-        return clamp01(lum * (1.0 - fog_amt) + haze * fog_amt), t_hit
+        return clamp01(lum * (1.0 - fog_amt) + haze * fog_amt), t_hit, mat_id
 
     def _shade_night_lit(self, hx, hy, hz, nx, ny, nz, dx, dy, dz, alb, spec_k, em, t_hit, b_hint):
         ndotl = max(0.0, nx * MOON_DIR[0] + ny * MOON_DIR[1] + nz * MOON_DIR[2])

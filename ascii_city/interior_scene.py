@@ -2,6 +2,7 @@
 
 import math
 from .math3d import clamp01, hash_float, ray_box, ray_cyl_y, ray_sphere, smoothstep
+from .micro_color import MAT_BUILDING, MAT_LIGHT, MAT_NATURE, MAT_SKY, MAT_STREET
 
 
 def build_interior_camera(b, floor_num):
@@ -193,7 +194,11 @@ class InteriorRoomScene:
         return clamp01(base)
 
     def trace_ray_with_depth(self, ox, oy, oz, dx, dy, dz):
-        """Raytracer 3D-rommet (vegger, gulv, tak, vinduer, taklampe, trapper og moebler)."""
+        lum, depth, _mat = self.trace_ray_full(ox, oy, oz, dx, dy, dz)
+        return lum, depth
+
+    def trace_ray_full(self, ox, oy, oz, dx, dy, dz):
+        """Raytracer 3D-rommet og returnerer (lum, depth, mat_id)."""
         hx, hz, h = self.ROOM_HX, self.ROOM_HZ, self.ROOM_H
         idx = 1.0 / dx if abs(dx) > 1e-12 else 1e30
         idy = 1.0 / dy if abs(dy) > 1e-12 else 1e30
@@ -305,7 +310,7 @@ class InteriorRoomScene:
                 hit = (fkind, best_t, rf[1], rf[2], rf[3])
 
         if hit is None:
-            return 0.04, 60.0
+            return 0.04, 60.0, MAT_SKY
 
         kind, t_hit, nx, ny, nz = hit
         px = ox + t_hit * dx
@@ -313,12 +318,13 @@ class InteriorRoomScene:
         pz = oz + t_hit * dz
 
         if kind == "lamp_glow":
-            return 1.0, t_hit
+            return 1.0, t_hit, MAT_LIGHT
         if kind == "sign_glow":
-            return 0.90, t_hit
+            return 0.90, t_hit, MAT_LIGHT
 
         # Materialer og detaljer
         spec_k = 0.06
+        mat_id = MAT_BUILDING
         if kind == "floor":
             # Tregulv med planker + midtteppe
             plank = -0.06 if abs((px * 2.2) - round(px * 2.2)) < 0.06 else 0.0
@@ -326,12 +332,15 @@ class InteriorRoomScene:
                 border = 0.08 if (abs(px) > 3.05 or pz < -1.85 or pz > 2.25) else 0.0
                 alb = clamp01(self.rug_alb + border)
                 spec_k = 0.02
+                mat_id = MAT_NATURE
             else:
                 alb = clamp01(self.floor_alb + plank)
                 spec_k = 0.14
+                mat_id = MAT_STREET
         elif kind == "ceiling":
             alb = 0.42
             spec_k = 0.02
+            mat_id = MAT_STREET
         elif kind == "wall_back":
             # To store nattvinduer paa bakveggen (ser ut over nattbyen!)
             in_win = (abs(px - 0.0) < 1.25 or abs(px - 3.05) < 0.95) and 1.10 <= py <= 3.15
@@ -346,8 +355,10 @@ class InteriorRoomScene:
                 )
                 if on_frame:
                     alb = 0.74
+                    mat_id = MAT_BUILDING
                 else:
-                    return self._window_night_view(dx, dy, dz), t_hit
+                    wlum = self._window_night_view(dx, dy, dz)
+                    return wlum, t_hit, (MAT_LIGHT if wlum > 0.45 else MAT_SKY)
             else:
                 # Brystpanel nederst, tapet/mur oeverst
                 if py < 1.05:
@@ -356,31 +367,38 @@ class InteriorRoomScene:
                 else:
                     stripe = 0.025 * math.sin(px * 5.0)
                     alb = clamp01(self.wall_alb + stripe)
+                mat_id = MAT_BUILDING
         elif kind == "wall_left":
             # Utgangsdor paa venstre vegg i 1. etasje
             if self.floor_num == 1 and abs(pz + 1.6) < 0.95 and py < 2.55:
                 if abs(pz + 1.6) > 0.80 or py > 2.38:
                     alb = 0.78  # Lys dorkarm
                 elif py > 2.02:
-                    return 0.84, t_hit  # Opplyst overvindu over utgangsdoren!
+                    return 0.84, t_hit, MAT_LIGHT  # Opplyst overvindu over utgangsdoren!
                 else:
                     alb = 0.22
             else:
                 alb = 0.34 if py < 1.05 else self.wall_alb
+            mat_id = MAT_BUILDING
         elif kind == "wall_right":
             alb = 0.34 if py < 1.05 else self.wall_alb
+            mat_id = MAT_BUILDING
         elif kind in ("stairs_up", "stairs_down"):
             edge = 0.14 if ny > 0.5 else -0.04
             alb = clamp01(0.46 + edge)
             spec_k = 0.10
+            mat_id = MAT_BUILDING
         elif kind == "wood_dark":
             alb = 0.22
+            mat_id = MAT_BUILDING
         elif kind == "metal":
             alb = 0.28
             spec_k = 0.30
+            mat_id = MAT_STREET
         elif kind == "table":
             alb = 0.42 if ny > 0.5 else 0.26
             spec_k = 0.14
+            mat_id = MAT_NATURE
         elif kind == "bookshelf":
             if nz < -0.5:
                 shelf = abs((py * 2.2) - round(py * 2.2)) < 0.10
@@ -388,11 +406,14 @@ class InteriorRoomScene:
                 alb = 0.26 if shelf else clamp01(0.46 + book)
             else:
                 alb = 0.28
+            mat_id = MAT_NATURE
         elif kind == "crate":
             plank = -0.06 if abs((py * 5.0) - round(py * 5.0)) < 0.10 else 0.0
             alb = clamp01(0.50 + plank)
+            mat_id = MAT_NATURE
         else:
             alb = 0.36
+            mat_id = MAT_NATURE
 
         # Innendors varm belysning fra lampene
         boost = self.lamp_light_boost(px, py, pz, nx, ny, nz)
@@ -409,4 +430,4 @@ class InteriorRoomScene:
             sp = max(0.0, (nx * hx_v + ny * hy_v + nz * hz_v) * hl)
             lum += spec_k * 0.45 * (sp ** 14)
 
-        return clamp01(lum), t_hit
+        return clamp01(lum), t_hit, mat_id

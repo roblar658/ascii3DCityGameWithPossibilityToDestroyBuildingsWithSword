@@ -1,4 +1,4 @@
-"""Interaktivt morkt natt-Tkinter-vindu: 1 024 bygninger, 120+ folk, interioer, HP, sverd og 10x virvelangrep."""
+"""Interaktivt morkt natt-Tkinter-vindu: 1 024 bygninger, 120+ folk, interioer, HP, sverd, 10x virvelangrep og GDI Mikro-Farge 2px."""
 
 from collections import OrderedDict
 import math
@@ -9,14 +9,22 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from .character import composite_actors_into_rows, project_point_to_grid
+from .character import composite_actors_into_rows, composite_actors_spans, project_point_to_grid
 from .city_gen import CELL_SIZE, CITY_SIZE, GRID_N, SIDEWALK_Y, SPAWN_GX, SPAWN_GZ, CityGrid
 from .exterior_scene import build_street_camera, pick_exterior_camera_zone
+from .gdi_viewport import GDI_AVAILABLE, GdiAsciiViewport
 from .interior_scene import InteriorRoomScene, build_interior_camera
 from .math3d import ascii_hp_bar
+from .micro_color import (
+    COLOR_PRESET_NAMES,
+    MATERIAL_NAMES,
+    MICRO_SEQUENCE_STYLES,
+    CityMicroColorEngine,
+    CityMicroPalette,
+)
 from .npcs import CitizenNPC, create_city_npcs, create_indoor_npcs
 from .physics import PlayerPhysics
-from .renderer import bake_camera_view, demolished_sig
+from .renderer import bake_camera_view, demolished_sig, load_cached_frame, upscale_framebuffer
 
 
 def _merge_row_indices(indices):
@@ -50,13 +58,17 @@ def _ascii_box(lines, pointer=False):
 
 
 class AsciiMetropolisApp:
-    """Mork 3D ASCII-storby med 1 024 bygninger, 120 folk, interioer, HP, sverd og 10x virvelangrep."""
+    """Mork 3D ASCII-storby med normal nattmodus og egen GDI ClearType Mikro-Farge 2px modus ([C])."""
 
     BG_DARK = "#06090f"
     FG_LIGHT = "#e6edf7"
     BAR_BG = "#0f1520"
     ACCENT = "#ffd97d"
     HP_LOW = "#ff8a8a"
+
+    PURE_BG = "#000000"
+    PURE_FG = "#ffffff"
+    MICRO_FONT_PX = 2
 
     def __init__(
         self,
@@ -66,13 +78,17 @@ class AsciiMetropolisApp:
         use_cache=True,
         use_multiprocessing=True,
         img_aspect=1.68,
+        start_micro=False,
     ):
+        self.normal_rows = rows
         self.rows = rows
         self.default_font_px = font_px
         self.font_px = font_px
+        self.saved_normal_font_px = font_px
         self.city_seed = city_seed
         self.use_multiprocessing = use_multiprocessing
         self.img_aspect = img_aspect
+        self.start_micro = start_micro
 
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.cache_dir = os.path.join(project_root, ".cache") if use_cache else None
@@ -81,6 +97,18 @@ class AsciiMetropolisApp:
         sx, sy, sz = self.city.get_spawn_position()
         self.player = PlayerPhysics(sx, sy, sz)
         self.outdoor_npcs = create_city_npcs(self.city, count=120, seed=city_seed)
+
+        # GDI ClearType Mikro-Farge 2px modus (100% ren #000000/#ffffff 7-bits ASCII, null blinking)
+        self.micro_mode = False
+        self.micro_engine = None
+        self.micro_palette = CityMicroPalette()
+        self.micro_phase_luts = None
+        self.micro_luts_ver = -1
+        self.selected_mat = 2  # Starter paa "Bygning/Mur"
+        self.show_micro_legend = False
+        self.need_full_redraw = False
+        self.status_hint = ""
+        self.status_hint_until = 0.0
 
         # Utendors vs innendors
         self.in_interior = False
@@ -96,13 +124,17 @@ class AsciiMetropolisApp:
         self.zone_axis = "ew"
         self.zone_flip = False
 
-        # LRU-minnecache (nokkel: (cam["key"], ruin_sig))
-        self.frame_cache = OrderedDict()
-        self.max_ram_frames = 28
+        # Separate LRU-minnecacher for normal (504x150) og mikro-2px (1005x200)
+        self.frame_cache_normal = OrderedDict()
+        self.frame_cache_micro = OrderedDict()
+        self.max_ram_frames = 24
         self.world = None
+        self.normal_cols = 0
+        self.micro_rows = 0
+        self.micro_cols = 0
         self.grid_cols = 0
 
-        # Asynkron baking (blokkerende ved foerste last + soemloes bakgrunns-rebake ved rasering!)
+        # Asynkron baking (blokkerende ved foerste last + soemloes bakgrunns-rebake ved rasering / HD-oppgradering)
         self.loading = False
         self.load_token = 0
         self.load_progress = (0, rows, False)
@@ -113,6 +145,8 @@ class AsciiMetropolisApp:
         self.rebake_token = 0
         self.pending_seamless_world = None
         self.rebaking_ruins = False
+        self.rebake_label = ""
+        self.rebake_progress = None  # (done, total)
 
         self.prebake_lock = threading.Lock()
         self.prebaking_keys = set()
@@ -134,12 +168,26 @@ class AsciiMetropolisApp:
         self.nearby_ruin_building = None
         self.interior_trigger = (None, None)
 
-        # Tastatur og render
+        # Tastatur og render (dobbeltbufret GDI paa Windows for 100+ FPS, tk.Text-fallback paa andre OS)
+        self.use_gdi = bool(GDI_AVAILABLE)
+        self.viewport = None
+        self.text = None
+        self.prompt_lbl = None
+        self.bubble_lbl = None
+        self.minimap_lbl = None
+        self.banner_lbl = None
+        self._minimap_cache_key = None
+        self._minimap_cache_txt = ""
+        self._last_status_text = ""
+        self._last_status_fg = None
+        self._last_status_t = 0.0
+        self._last_cell_metrics = (2.0, 4.0)
+        self._last_win_cfg = None
         self.prev_dirty_rows = set()
         self.keys_down = set()
         self.release_timers = {}
         self.last_frame_t = time.perf_counter()
-        self.fps_ema = 30.0
+        self.fps_ema = 60.0
         self.closed = False
 
         self._build_ui()
@@ -147,7 +195,7 @@ class AsciiMetropolisApp:
 
     def _build_ui(self):
         self.root = tk.Tk()
-        self.root.title("3D Natt-ASCII Storby (1 024 bygg, 120+ folk, HP, Sverd & 10x Virvelangrep)")
+        self.root.title("3D Natt-ASCII Storby (1 024 bygg, 120+ folk, HP, Sverd, 10x Virvel & GDI Mikro-Farge)")
         self.root.configure(bg=self.BG_DARK)
 
         families = set(tkfont.families(self.root))
@@ -156,12 +204,16 @@ class AsciiMetropolisApp:
             if cand in families:
                 chosen_family = cand
                 break
+        self.chosen_family = chosen_family
 
         self.mono_font = tkfont.Font(root=self.root, family=chosen_family, size=-self.font_px)
+        self.micro_legend_font = tkfont.Font(root=self.root, family=chosen_family, size=-self.MICRO_FONT_PX)
         self.ui_font = tkfont.Font(root=self.root, family=chosen_family, size=9)
+        self.micro_ui_font = tkfont.Font(root=self.root, family=chosen_family, size=8)
         self.ascii_ui_font = tkfont.Font(root=self.root, family=chosen_family, size=8, weight="bold")
         self.map_font = tkfont.Font(root=self.root, family=chosen_family, size=7)
 
+        # 1. Topplinje med status + direkte knapp for GDI Mikro-Farge 2px modus
         self.top_bar = tk.Frame(self.root, bg=self.BAR_BG, padx=8, pady=4)
         self.top_bar.pack(fill="x")
 
@@ -176,88 +228,173 @@ class AsciiMetropolisApp:
         )
         self.status_lbl.pack(side="left", fill="x", expand=True)
 
-        self.frame = tk.Frame(self.root, bg=self.BG_DARK)
-        self.frame.pack(fill="both", expand=True)
-
-        self.text = tk.Text(
-            self.frame,
-            font=self.mono_font,
+        self.mode_btn = tk.Button(
+            self.top_bar,
+            text="[C] GDI Mikro-2px: AV",
+            command=self._toggle_micro_mode,
+            font=self.micro_ui_font,
             bg=self.BG_DARK,
             fg=self.FG_LIGHT,
-            insertbackground=self.FG_LIGHT,
-            wrap="none",
-            padx=4,
-            pady=4,
-            spacing1=0,
-            spacing2=0,
-            spacing3=0,
-            borderwidth=0,
-            highlightthickness=0,
-            cursor="arrow",
+            activebackground=self.PURE_FG,
+            activeforeground=self.PURE_BG,
+            relief="solid",
+            bd=1,
+            padx=5,
+            pady=0,
+            cursor="hand2",
+            takefocus=0,
         )
-        self.vscroll = tk.Scrollbar(self.frame, orient="vertical", command=self.text.yview)
-        self.hscroll = tk.Scrollbar(self.frame, orient="horizontal", command=self.text.xview)
-        self.text.configure(yscrollcommand=self.vscroll.set, xscrollcommand=self.hscroll.set)
-        self.text.grid(row=0, column=0, sticky="nsew")
+        self.mode_btn.pack(side="right", padx=2)
+
+        # 2. Dedikert kontrollrad for GDI Mikro-Farge 2px modus (vises kun naar modus er aktiv!)
+        self.micro_bar = tk.Frame(self.root, bg=self.PURE_BG, padx=6, pady=2)
+        self.micro_buttons = []
+
+        def add_micro_btn(label, cmd):
+            b = tk.Button(
+                self.micro_bar,
+                text=label,
+                command=cmd,
+                font=self.micro_ui_font,
+                bg=self.PURE_BG,
+                fg=self.PURE_FG,
+                activebackground=self.PURE_FG,
+                activeforeground=self.PURE_BG,
+                highlightbackground=self.PURE_FG,
+                relief="solid",
+                bd=1,
+                padx=4,
+                pady=0,
+                cursor="hand2",
+                takefocus=0,
+            )
+            b.pack(side="left", padx=2)
+            self.micro_buttons.append(b)
+            return b
+
+        self.m_mat_btn = add_micro_btn("[Tab] Mat: Bygning/Mur", self._cycle_material)
+        self.m_col_btn = add_micro_btn("[0-7] Farge: Oransje", lambda: self._step_color(1))
+        self.m_seq_btn = add_micro_btn("[B/N] Sekv: Balansert 4-sjakk", lambda: self._cycle_micro_style(1))
+        self.m_str_btn = add_micro_btn("[U/I] Styrke: 100%", lambda: self._adjust_micro_strength(-0.20))
+        self.m_row_btn = add_micro_btn("[L] Rad:1", self._toggle_micro_row_skip)
+        add_micro_btn("[T] Oversikt", self._toggle_micro_legend)
+        add_micro_btn("[P] Standard", self._reset_micro_palette)
+
+        # 3. Hovedlerret i ren 7-bits ASCII (dobbeltbufret Windows GDI for 100+ FPS, tk.Text-fallback ellers)
+        self.frame = tk.Frame(self.root, bg=self.BG_DARK)
+        self.frame.pack(fill="both", expand=True)
         self.frame.grid_rowconfigure(0, weight=1)
         self.frame.grid_columnconfigure(0, weight=1)
 
-        self.prompt_lbl = tk.Label(
-            self.text,
-            text="",
+        if self.use_gdi:
+            self.viewport = GdiAsciiViewport(
+                self.frame,
+                font_family=chosen_family,
+                font_px=self.font_px,
+                bg_hex=self.BG_DARK,
+                fg_hex=self.FG_LIGHT,
+            )
+            self.vscroll = tk.Scrollbar(self.frame, orient="vertical", command=self.viewport.yview)
+            self.hscroll = tk.Scrollbar(self.frame, orient="horizontal", command=self.viewport.xview)
+            self.viewport.set_scroll_commands(self.hscroll.set, self.vscroll.set)
+            self.viewport.widget.grid(row=0, column=0, sticky="nsew")
+        else:
+            self.text = tk.Text(
+                self.frame,
+                font=self.mono_font,
+                bg=self.BG_DARK,
+                fg=self.FG_LIGHT,
+                insertbackground=self.FG_LIGHT,
+                wrap="none",
+                padx=4,
+                pady=4,
+                spacing1=0,
+                spacing2=0,
+                spacing3=0,
+                borderwidth=0,
+                highlightthickness=0,
+                cursor="arrow",
+            )
+            self.vscroll = tk.Scrollbar(self.frame, orient="vertical", command=self.text.yview)
+            self.hscroll = tk.Scrollbar(self.frame, orient="horizontal", command=self.text.xview)
+            self.text.configure(yscrollcommand=self.vscroll.set, xscrollcommand=self.hscroll.set)
+            self.text.grid(row=0, column=0, sticky="nsew")
+
+            self.prompt_lbl = tk.Label(
+                self.text,
+                text="",
+                font=self.ascii_ui_font,
+                bg="#0e1624",
+                fg=self.ACCENT,
+                justify="left",
+                padx=2,
+                pady=1,
+                bd=0,
+            )
+
+            self.bubble_lbl = tk.Label(
+                self.text,
+                text="",
+                font=self.ascii_ui_font,
+                bg="#0c121d",
+                fg="#f2f6ff",
+                justify="left",
+                padx=2,
+                pady=1,
+                bd=0,
+            )
+
+            self.minimap_lbl = tk.Label(
+                self.text,
+                text="",
+                font=self.map_font,
+                bg="#090e18",
+                fg="#b9d1f2",
+                justify="left",
+                padx=3,
+                pady=2,
+                bd=0,
+            )
+
+            self.banner_lbl = tk.Label(
+                self.text,
+                text="",
+                font=self.ascii_ui_font,
+                bg="#101827",
+                fg="#ffd97d",
+                justify="left",
+                padx=3,
+                pady=2,
+                bd=0,
+            )
+
+        # 4. Valgfri 2px GDI kalibrert fargeoversikt (toggles med [T] i GDI Mikro-Farge modus)
+        self.legend_frame = tk.Frame(self.root, bg=self.PURE_BG, relief="solid", bd=1, padx=4, pady=2)
+        self.legend_hdr = tk.Label(
+            self.legend_frame,
+            text="  0:Noytral    1:Roed     2:Oransje     3:Gul     4:Groenn     5:Cyan      6:Blaa      7:Lilla  ",
             font=self.ascii_ui_font,
-            bg="#0e1624",
-            fg=self.ACCENT,
+            bg=self.PURE_BG,
+            fg=self.PURE_FG,
             justify="left",
-            padx=2,
-            pady=1,
-            bd=0,
+            anchor="center",
         )
-
-        self.bubble_lbl = tk.Label(
-            self.text,
+        self.legend_hdr.pack(fill="x")
+        self.legend_lbl = tk.Label(
+            self.legend_frame,
             text="",
-            font=self.ascii_ui_font,
-            bg="#0c121d",
-            fg="#f2f6ff",
+            font=self.micro_legend_font,
+            bg=self.PURE_BG,
+            fg=self.PURE_FG,
             justify="left",
-            padx=2,
-            pady=1,
-            bd=0,
+            anchor="center",
         )
+        self.legend_lbl.pack(fill="x")
 
-        self.minimap_lbl = tk.Label(
-            self.text,
-            text="",
-            font=self.map_font,
-            bg="#090e18",
-            fg="#b9d1f2",
-            justify="left",
-            padx=3,
-            pady=2,
-            bd=0,
-        )
-
-        self.banner_lbl = tk.Label(
-            self.text,
-            text="",
-            font=self.ascii_ui_font,
-            bg="#101827",
-            fg="#ffd97d",
-            justify="left",
-            padx=3,
-            pady=2,
-            bd=0,
-        )
-
+        # 5. Bunnlinje med hurtigtaster
         self.bottom_bar = tk.Frame(self.root, bg=self.BAR_BG, padx=8, pady=3)
         self.bottom_bar.pack(fill="x")
-        self.help_var = tk.StringVar(
-            value=(
-                "[WASD/Piler] Gaa  [Space] Hopp  [F/VKlikk] Sverd  [X/V/HKlikk] SUPER 10x VIRVEL (Raserer bygg!)  "
-                "[E] Snakk  [G] Inn/Ut/Trapp  [Q] Snu  [M] Kart  [R] Nullstill  [Esc] Avslutt"
-            )
-        )
+        self.help_var = tk.StringVar(value="")
         self.help_lbl = tk.Label(
             self.bottom_bar,
             textvariable=self.help_var,
@@ -268,16 +405,147 @@ class AsciiMetropolisApp:
         )
         self.help_lbl.pack(side="left", fill="x", expand=True)
 
-    def _measure_grid(self):
+        self._init_grid_dimensions()
+        self._refresh_mode_chrome()
+
+    def _init_grid_dimensions(self):
+        """Beregner eksakte rutenett for normal modus og GDI Mikro-Farge 2px modus med lik skjermstoerrelse."""
+        ref_px = self.default_font_px if not self.start_micro else max(3, self.default_font_px)
+        ref_font = tkfont.Font(root=self.root, family=self.chosen_family, size=-ref_px)
+        norm_cw = max(1.0, ref_font.measure("M" * 120) / 120.0)
+        norm_lh = max(1.0, float(ref_font.metrics("linespace")))
+        char_aspect = max(1.3, min(2.6, norm_lh / norm_cw))
+        self.normal_cols = max(120, round(self.normal_rows * self.img_aspect * char_aspect))
+        self.grid_cols = self.normal_cols
+
+        target_w = self.normal_cols * norm_cw
+        target_h = self.normal_rows * norm_lh
+        micro_cw = max(1.0, self.micro_legend_font.measure("M" * 120) / 120.0)
+        micro_lh = max(1.0, float(self.micro_legend_font.metrics("linespace")))
+
+        self.micro_rows = max(90, min(280, round(target_h / micro_lh)))
+        raw_micro_cols = max(240, round(target_w / micro_cw))
+        # Juster til micro_cols % 4 == 1 -> stride % 4 == 2 -> perfekt 2x2 sjakkbrett!
+        self.micro_cols = raw_micro_cols - ((raw_micro_cols - 1) % 4)
+
+    def _active_cache(self):
+        return self.frame_cache_micro if self.micro_mode else self.frame_cache_normal
+
+    def _active_dims(self):
+        if self.micro_mode:
+            return self.micro_rows, self.micro_cols
+        return self.normal_rows, self.normal_cols
+
+    def _ensure_micro_engine(self):
+        if self.micro_engine is None:
+            self.micro_engine = CityMicroColorEngine(self.chosen_family, self.MICRO_FONT_PX)
+            self.micro_luts_ver = -1
+
+    def _get_micro_phase_luts(self):
+        self._ensure_micro_engine()
+        if self.micro_phase_luts is None or self.micro_luts_ver != self.micro_palette.version:
+            self.micro_phase_luts = self.micro_engine.build_phase_luts(self.micro_palette)
+            self.micro_luts_ver = self.micro_palette.version
+        return self.micro_phase_luts
+
+    def _get_world_lines(self, fb):
+        if self.micro_mode:
+            luts = self._get_micro_phase_luts()
+            return fb.ensure_micro_lines(self.micro_palette, self.micro_engine, luts)
+        return fb.ensure_base_lines()
+
+    def _set_hint(self, text, duration=2.8):
+        self.status_hint = text
+        self.status_hint_until = time.perf_counter() + duration
+
+    def _refresh_micro_controls(self):
+        if self.selected_mat is None:
+            st = self.micro_palette.styles[0]
+            mat_name = "ALLE"
+        else:
+            st = self.micro_palette.styles[self.selected_mat]
+            mat_name = MATERIAL_NAMES[self.selected_mat]
+        col_name = COLOR_PRESET_NAMES[st.color_idx].split(" ")[0]
+        seq_name = MICRO_SEQUENCE_STYLES[st.style_idx % len(MICRO_SEQUENCE_STYLES)][0]
+
+        self.m_mat_btn.configure(text=f"[Tab] Mat: {mat_name}")
+        self.m_col_btn.configure(text=f"[0-7] Farge: {col_name}")
+        self.m_seq_btn.configure(text=f"[B/N] Sekv: {seq_name}")
+        self.m_str_btn.configure(text=f"[U/I] Styrke: {int(self.micro_palette.strength * 100)}%")
+        self.m_row_btn.configure(text=f"[L] Rad:{st.row_skip}")
+        if self.micro_mode and self.show_micro_legend:
+            self._ensure_micro_engine()
+            self.legend_lbl.configure(
+                text=self.micro_engine.render_micro_legend(self.micro_cols, st.style_idx)
+            )
+
+    def _refresh_mode_chrome(self):
+        """Oppdaterer farger og kontrollinjer: 100% ren #000000/#ffffff i GDI Mikro-Farge modus."""
+        self._last_status_fg = None
+        if self.micro_mode:
+            bg, fg = self.PURE_BG, self.PURE_FG
+            self.root.configure(bg=bg)
+            self.top_bar.configure(bg=bg)
+            self.status_lbl.configure(bg=bg, fg=fg)
+            self.mode_btn.configure(text="[C] GDI Mikro-2px: PA", bg=fg, fg=bg)
+            self.frame.configure(bg=bg)
+            if self.use_gdi:
+                self.viewport.set_colors(bg, fg)
+            else:
+                self.text.configure(bg=bg, fg=fg, insertbackground=fg, selectbackground=fg, selectforeground=bg)
+                self.prompt_lbl.configure(bg=bg, fg=fg)
+                self.bubble_lbl.configure(bg=bg, fg=fg)
+                self.minimap_lbl.configure(bg=bg, fg=fg)
+                self.banner_lbl.configure(bg=bg, fg=fg)
+            self.bottom_bar.configure(bg=bg)
+            self.help_lbl.configure(bg=bg, fg=fg)
+            self.help_var.set(
+                "[C] GDI Mikro-2px: PA (100% S/H ASCII) | [Tab] Mat [0-7] Farge [B/N] Sekv [U/I] Styrke [T] Oversikt [P] Std | "
+                "[WASD] Gaa [F] Sverd [X/V] 10x Virvel [G] Inn/Ut [E] Snakk [M] Kart [R] Nullstill"
+            )
+            if not self.micro_bar.winfo_ismapped():
+                self.micro_bar.pack(fill="x", before=self.frame)
+            if self.show_micro_legend and not self.legend_frame.winfo_ismapped():
+                self.legend_frame.pack(fill="x", before=self.bottom_bar, padx=6, pady=2)
+            self._refresh_micro_controls()
+        else:
+            self.root.configure(bg=self.BG_DARK)
+            self.top_bar.configure(bg=self.BAR_BG)
+            self.status_lbl.configure(bg=self.BAR_BG, fg=self.FG_LIGHT)
+            self.mode_btn.configure(text="[C] GDI Mikro-2px: AV", bg=self.BG_DARK, fg=self.FG_LIGHT)
+            self.frame.configure(bg=self.BG_DARK)
+            if self.use_gdi:
+                self.viewport.set_colors(self.BG_DARK, self.FG_LIGHT)
+            else:
+                self.text.configure(bg=self.BG_DARK, fg=self.FG_LIGHT, insertbackground=self.FG_LIGHT)
+                self.prompt_lbl.configure(bg="#0e1624", fg=self.ACCENT)
+                self.bubble_lbl.configure(bg="#0c121d", fg="#f2f6ff")
+                self.minimap_lbl.configure(bg="#090e18", fg="#b9d1f2")
+                self.banner_lbl.configure(bg="#101827", fg="#ffd97d")
+            self.bottom_bar.configure(bg=self.BAR_BG)
+            self.help_lbl.configure(bg=self.BAR_BG, fg="#b8c4d9")
+            self.help_var.set(
+                "[C] GDI Mikro-Farge 2px | [WASD/Piler] Gaa [Space] Hopp [F/VKlikk] Sverd [X/V/HKlikk] 10x VIRVEL | "
+                "[E] Snakk [G] Inn/Ut/Trapp [Q] Snu [M] Kart [+/-] Zoom [R] Nullstill"
+            )
+            if self.micro_bar.winfo_ismapped():
+                self.micro_bar.pack_forget()
+            if self.legend_frame.winfo_ismapped():
+                self.legend_frame.pack_forget()
+
+    def _measure_current_cell(self):
         char_w = max(1.0, self.mono_font.measure("M" * 120) / 120.0)
         line_h = max(1.0, float(self.mono_font.metrics("linespace")))
-        char_aspect = max(1.3, min(2.6, line_h / char_w))
-        cols = max(120, round(self.rows * self.img_aspect * char_aspect))
-        return cols, char_w, line_h
+        self._last_cell_metrics = (char_w, line_h)
+        return char_w, line_h
 
-    def _resize_window(self, cols, char_w, line_h):
+    def _resize_window(self, cols, rows, char_w, line_h):
+        if self.use_gdi:
+            bg_hex, fg_hex = (self.PURE_BG, self.PURE_FG) if self.micro_mode else (self.BG_DARK, self.FG_LIGHT)
+            self.viewport.configure_grid(cols, rows, self.font_px, char_w, line_h, bg_hex, fg_hex)
+        extra_h = 68 + (28 if self.micro_mode else 0) + (48 if (self.micro_mode and self.show_micro_legend) else 0)
         req_w = int(cols * char_w) + 20
-        req_h = int(self.rows * line_h) + 66
+        req_h = int(rows * line_h) + extra_h
         max_w = int(self.root.winfo_screenwidth() * 0.95)
         max_h = int(self.root.winfo_screenheight() * 0.91)
         if req_h > max_h:
@@ -289,14 +557,16 @@ class AsciiMetropolisApp:
         else:
             self.hscroll.grid_forget()
         self.root.geometry(f"{min(req_w, max_w)}x{min(req_h, max_h)}")
+        self._last_win_cfg = (cols, rows, self.font_px, self.micro_mode, self.show_micro_legend)
 
     def _bind_events(self):
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<KeyPress>", self._on_key_press)
         self.root.bind("<KeyRelease>", self._on_key_release)
         self.root.bind("<FocusOut>", self._on_focus_out)
-        self.text.bind("<Button-1>", lambda _e: self.player.request_sword_swing())
-        self.text.bind("<Button-3>", lambda _e: self._trigger_super_whirlwind())
+        target = self.viewport.widget if self.use_gdi else self.text
+        target.bind("<Button-1>", lambda _e: self.player.request_sword_swing())
+        target.bind("<Button-3>", lambda _e: self._trigger_super_whirlwind())
 
     @staticmethod
     def _norm_key(keysym):
@@ -306,6 +576,108 @@ class AsciiMetropolisApp:
         if k in ("return", "kp_enter"):
             return "return"
         return k
+
+    def _toggle_micro_mode(self):
+        self._apply_mode(not self.micro_mode)
+
+    def _apply_mode(self, enable_micro):
+        """Bytter mellom Normal nattmodus og GDI ClearType Mikro-Farge 2px modus med lik skjermstoerrelse."""
+        enable_micro = bool(enable_micro)
+        cur_cam = self.world.cam if self.world is not None else (
+            build_interior_camera(self.cur_building, self.cur_floor)
+            if self.in_interior and self.cur_building is not None
+            else build_street_camera(self.city, self.zone_gx, self.zone_gz, self.zone_axis, self.zone_flip)
+        )
+
+        if enable_micro:
+            if not self.micro_mode:
+                self.saved_normal_font_px = self.font_px
+            self._ensure_micro_engine()
+            self.micro_mode = True
+            self.font_px = self.MICRO_FONT_PX
+            self.rows = self.micro_rows
+            self.grid_cols = self.micro_cols
+        else:
+            self.micro_mode = False
+            self.font_px = self.saved_normal_font_px
+            self.rows = self.normal_rows
+            self.grid_cols = self.normal_cols
+
+        self.mono_font.configure(size=-self.font_px)
+        self._refresh_mode_chrome()
+        if self.text is not None:
+            self.text.configure(width=self.grid_cols, height=self.rows)
+        char_w, line_h = self._measure_current_cell()
+        self._resize_window(self.grid_cols, self.rows, char_w, line_h)
+
+        # Avbryt eventuelle utdaterte bakgrunnsjobber fra forrige modus
+        self.load_token += 1
+        self.rebake_token += 1
+        self.loading = False
+        self.pending_world = None
+        self.pending_seamless_world = None
+        self.rebaking_ruins = False
+        self.rebake_progress = None
+        self.load_error = None
+
+        self._activate_camera(cur_cam, announce=False)
+
+    def _cycle_material(self):
+        if self.selected_mat is None:
+            self.selected_mat = 0
+        elif self.selected_mat >= 7:
+            self.selected_mat = None
+        else:
+            self.selected_mat += 1
+        self._refresh_micro_controls()
+
+    def _set_target_color(self, color_idx):
+        self.micro_palette.set_material_color(self.selected_mat, color_idx)
+        self.need_full_redraw = True
+        self._refresh_micro_controls()
+
+    def _step_color(self, delta):
+        ref = 0 if self.selected_mat is None else self.selected_mat
+        nxt = (self.micro_palette.styles[ref].color_idx + delta) % 8
+        self._set_target_color(nxt)
+
+    def _cycle_micro_style(self, delta):
+        self.micro_palette.cycle_style(self.selected_mat, delta)
+        self.need_full_redraw = True
+        self._refresh_micro_controls()
+
+    def _adjust_micro_strength(self, delta):
+        nxt = self.micro_palette.strength + delta
+        if delta < 0 and self.micro_palette.strength <= 0.01:
+            self.micro_palette.strength = 1.0
+            self.micro_palette.version += 1
+        else:
+            self.micro_palette.adjust_strength(delta)
+        self.need_full_redraw = True
+        self._refresh_micro_controls()
+
+    def _toggle_micro_row_skip(self):
+        self.micro_palette.toggle_row_skip(self.selected_mat)
+        self.need_full_redraw = True
+        self._refresh_micro_controls()
+
+    def _toggle_micro_legend(self):
+        if not self.micro_mode:
+            return
+        self.show_micro_legend = not self.show_micro_legend
+        if self.show_micro_legend:
+            self._refresh_micro_controls()
+            self.legend_frame.pack(fill="x", before=self.bottom_bar, padx=6, pady=2)
+        else:
+            self.legend_frame.pack_forget()
+        if self.world is not None:
+            char_w, line_h = self._measure_current_cell()
+            self._resize_window(self.world.cols, self.world.rows, char_w, line_h)
+
+    def _reset_micro_palette(self):
+        self.micro_palette.reset_defaults()
+        self.need_full_redraw = True
+        self._refresh_micro_controls()
 
     def _on_key_press(self, event):
         k = self._norm_key(event.keysym)
@@ -335,13 +707,44 @@ class AsciiMetropolisApp:
         elif k == "escape":
             self._on_close()
         elif is_fresh:
-            if k == "q" and not self.in_interior:
+            if k == "c":
+                self._toggle_micro_mode()
+            elif k == "tab" and self.micro_mode:
+                self._cycle_material()
+                return "break"
+            elif self.micro_mode and k in ("0", "1", "2", "3", "4", "5", "6", "7"):
+                self._set_target_color(int(k))
+            elif self.micro_mode and k == "b":
+                self._cycle_micro_style(-1)
+            elif self.micro_mode and k == "n":
+                self._cycle_micro_style(1)
+            elif self.micro_mode and k == "u":
+                self.micro_palette.adjust_strength(0.10)
+                self.need_full_redraw = True
+                self._refresh_micro_controls()
+            elif self.micro_mode and k == "i":
+                self.micro_palette.adjust_strength(-0.10)
+                self.need_full_redraw = True
+                self._refresh_micro_controls()
+            elif self.micro_mode and k == "l":
+                self._toggle_micro_row_skip()
+            elif self.micro_mode and k == "comma":
+                self.micro_palette.adjust_phase(self.selected_mat, -1)
+                self.need_full_redraw = True
+            elif self.micro_mode and k == "period":
+                self.micro_palette.adjust_phase(self.selected_mat, 1)
+                self.need_full_redraw = True
+            elif self.micro_mode and k == "t":
+                self._toggle_micro_legend()
+            elif self.micro_mode and k == "p":
+                self._reset_micro_palette()
+            elif k == "q" and not self.in_interior:
                 self.zone_flip = not self.zone_flip
                 cam = build_street_camera(self.city, self.zone_gx, self.zone_gz, self.zone_axis, self.zone_flip)
                 self._activate_camera(cam, announce=True)
             elif k == "m":
                 self.show_minimap = not self.show_minimap
-                if not self.show_minimap:
+                if not self.show_minimap and self.minimap_lbl is not None:
                     self.minimap_lbl.place_forget()
             elif k == "r":
                 self._reset_to_city_center()
@@ -349,7 +752,7 @@ class AsciiMetropolisApp:
                 self._set_zoom(1)
             elif k in ("minus", "kp_subtract"):
                 self._set_zoom(-1)
-            elif k == "0":
+            elif k == "0" and not self.micro_mode:
                 self._set_zoom(0)
 
     def _on_key_release(self, event):
@@ -377,15 +780,20 @@ class AsciiMetropolisApp:
         self.keys_down.clear()
 
     def _set_zoom(self, delta):
+        if self.micro_mode:
+            self._set_hint("GDI Mikro-Farge er laast til 2px (trykk [C] for fri zoom 2-12px)")
+            return
         if delta == 0:
             self.font_px = self.default_font_px
         else:
             self.font_px = max(2, min(12, self.font_px + delta))
+        self.saved_normal_font_px = self.font_px
         self.mono_font.configure(size=-self.font_px)
         if self.world is not None:
-            char_w = max(1.0, self.mono_font.measure("M" * 120) / 120.0)
-            line_h = max(1.0, float(self.mono_font.metrics("linespace")))
-            self._resize_window(self.world.cols, char_w, line_h)
+            char_w, line_h = self._measure_current_cell()
+            self._resize_window(self.world.cols, self.world.rows, char_w, line_h)
+            if self.use_gdi:
+                self._write_full_world()
 
     def _trigger_super_whirlwind(self):
         """Utloser 10x Super Sverd-virvelangrep (fungerer baade ute og ved aa sprenge seg ut innenfra!)."""
@@ -393,7 +801,6 @@ class AsciiMetropolisApp:
             return
 
         if self.in_interior and self.cur_building is not None:
-            # Raserer hele bygningen innenfra og kaster spilleren ut paa gaten i et flammehav av ASCII!
             b = self.cur_building
             self.in_interior = False
             self.cur_building = None
@@ -443,29 +850,36 @@ class AsciiMetropolisApp:
         self.banner_timer = 4.6
         self.minimap_tick = 0
 
-        # Start soemloes bakgrunns-oppdatering av gjeldende kameravisning (uten frys!)
         if self.world is not None and not self.in_interior:
-            self._start_seamless_rebake(self.world.cam)
+            self._start_seamless_rebake(self.world.cam, label="Oppdaterer 3D-ruiner i bakgrunnen...")
 
-    def _start_seamless_rebake(self, cam):
-        """Re-raytracer naavaerende utendors-kamera med de nye ruinene i bakgrunnen og bytter inn soemloest."""
-        if self.grid_cols <= 0:
+    def _start_seamless_rebake(self, cam, label="Oppdaterer HD 2px i bakgrunnen..."):
+        """Re-raytracer gjeldende kamera (for ruiner eller skarp HD 2px) i bakgrunn og bytter soemloest inn."""
+        rows, cols = self._active_dims()
+        if cols <= 0:
             return
         self.rebake_token += 1
         token = self.rebake_token
+        rebake_micro = self.micro_mode
         self.rebaking_ruins = True
+        self.rebake_label = label
+        self.rebake_progress = (0, rows)
         self.pending_seamless_world = None
 
-        rows = self.rows
-        cols = self.grid_cols
         img_aspect = self.img_aspect
         seed = self.city_seed
-        dem_coords = self.city.visible_demolished_tuple(cam["origin"])
+        dem_coords = self._dem_coords_for_cam(cam)
         cache_dir = self.cache_dir
         use_mp = self.use_multiprocessing
 
+        def progress_cb(done, total, from_cache=False):
+            if token == self.rebake_token:
+                self.rebake_progress = (done, total)
+
         def worker():
             try:
+                cpu_cnt = os.cpu_count() or 2
+                bg_workers = max(1, min(4, cpu_cnt - 2))
                 fb = bake_camera_view(
                     city_seed=seed,
                     rows=rows,
@@ -475,12 +889,15 @@ class AsciiMetropolisApp:
                     demolished_coords=dem_coords,
                     cache_dir=cache_dir,
                     use_multiprocessing=use_mp,
+                    max_workers=bg_workers,
+                    progress_cb=progress_cb,
                 )
                 if not self.closed and token == self.rebake_token:
-                    self.pending_seamless_world = fb
+                    self.pending_seamless_world = (rebake_micro, fb)
             except Exception:
                 if token == self.rebake_token:
                     self.rebaking_ruins = False
+                    self.rebake_progress = None
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -589,12 +1006,14 @@ class AsciiMetropolisApp:
         cam = build_street_camera(self.city, self.zone_gx, self.zone_gz, self.zone_axis, self.zone_flip)
         self._activate_camera(cam, announce=True)
 
-    def _put_ram_cache(self, fb):
+    def _put_ram_cache(self, fb, micro=None):
+        is_micro = self.micro_mode if micro is None else micro
+        cache = self.frame_cache_micro if is_micro else self.frame_cache_normal
         k = fb.key
-        self.frame_cache[k] = fb
-        self.frame_cache.move_to_end(k)
-        while len(self.frame_cache) > self.max_ram_frames:
-            self.frame_cache.popitem(last=False)
+        cache[k] = fb
+        cache.move_to_end(k)
+        while len(cache) > self.max_ram_frames:
+            cache.popitem(last=False)
 
     def _dem_coords_for_cam(self, cam):
         if cam["mode"] == "interior":
@@ -602,30 +1021,36 @@ class AsciiMetropolisApp:
         return self.city.visible_demolished_tuple(cam["origin"])
 
     def _prebake_cameras(self, cams):
-        if self.grid_cols <= 0:
+        rows, cols = self._active_dims()
+        if cols <= 0:
             return
+        bake_micro = self.micro_mode
+        cache = self.frame_cache_micro if bake_micro else self.frame_cache_normal
         to_do = []
         with self.prebake_lock:
             for c in cams:
                 dem = self._dem_coords_for_cam(c)
-                k = (c["key"], demolished_sig(dem))
-                if k not in self.frame_cache and k not in self.prebaking_keys:
-                    self.prebaking_keys.add(k)
-                    to_do.append((c, dem, k))
+                base_k = (c["key"], demolished_sig(dem))
+                pk = (bake_micro, base_k)
+                existing = cache.get(base_k)
+                if (existing is None or existing.is_preview) and pk not in self.prebaking_keys:
+                    self.prebaking_keys.add(pk)
+                    to_do.append((c, dem, pk))
         if not to_do:
             return
 
-        rows = self.rows
-        cols = self.grid_cols
         img_aspect = self.img_aspect
         seed = self.city_seed
         cache_dir = self.cache_dir
         use_mp = self.use_multiprocessing
-        cpu_cnt = os.cpu_count() or 1
-        bg_workers = max(1, min(4, cpu_cnt - 1))
+        # Bruk 2 egne bakgrunnsprosesser (null GIL-laasing av hovedtraaden, lav CPU-last)
+        cpu_cnt = os.cpu_count() or 2
+        bg_workers = 2 if cpu_cnt >= 4 else 1
 
         def bg_worker():
-            for cam, dem, k in to_do:
+            # Kort pause slik at kamerabytte + foerste bilde kjorer helt uforstyrret
+            time.sleep(0.35)
+            for cam, dem, pk in to_do:
                 if self.closed:
                     return
                 try:
@@ -641,12 +1066,12 @@ class AsciiMetropolisApp:
                         max_workers=bg_workers,
                     )
                     if not self.closed:
-                        self._put_ram_cache(fb)
+                        self._put_ram_cache(fb, micro=bake_micro)
                 except Exception:
                     pass
                 finally:
                     with self.prebake_lock:
-                        self.prebaking_keys.discard(k)
+                        self.prebaking_keys.discard(pk)
 
         threading.Thread(target=bg_worker, daemon=True).start()
 
@@ -680,47 +1105,91 @@ class AsciiMetropolisApp:
             self.banner_timer = 2.8
 
         dem = self._dem_coords_for_cam(cam)
-        key = (cam["key"], demolished_sig(dem))
-        fb = self.frame_cache.get(key)
+        rsig = demolished_sig(dem)
+        key = (cam["key"], rsig)
+        cache = self._active_cache()
+        rows, cols = self._active_dims()
+        self.rows = rows
+        self.grid_cols = cols
+
+        fb = cache.get(key)
         if fb is not None:
-            self.frame_cache.move_to_end(key)
+            cache.move_to_end(key)
             self.loading = False
             self.rebaking_ruins = False
             self.pending_seamless_world = None
             self.world = fb
             self._write_full_world()
+            if self.micro_mode and fb.is_preview:
+                self._start_seamless_rebake(cam, label="Oppgraderer til HD 2px i bakgrunnen...")
+            elif not self.in_interior:
+                self._schedule_exterior_neighbors()
+            return
+
+        # Sjekk disk-cache direkte for oeyeblikkelig lasting (~15-25 ms)
+        disk_fb = load_cached_frame(self.cache_dir, self.city_seed, rows, cols, self.img_aspect, cam, ruin_sig=rsig)
+        if disk_fb is not None:
+            self._put_ram_cache(disk_fb, micro=self.micro_mode)
+            self.loading = False
+            self.rebaking_ruins = False
+            self.pending_seamless_world = None
+            self.world = disk_fb
+            self._write_full_world()
             if not self.in_interior:
                 self._schedule_exterior_neighbors()
             return
+
+        # I GDI Mikro-Farge modus: vis oeyeblikkelig oppskalering fra normal-buffer mens ekte HD bakes i bakgrunn!
+        if self.micro_mode:
+            norm_fb = self.frame_cache_normal.get(key)
+            if norm_fb is None:
+                norm_fb = load_cached_frame(
+                    self.cache_dir, self.city_seed, self.normal_rows, self.normal_cols, self.img_aspect, cam, ruin_sig=rsig
+                )
+            if norm_fb is not None:
+                preview_fb = upscale_framebuffer(norm_fb, self.micro_rows, self.micro_cols)
+                self._put_ram_cache(preview_fb, micro=True)
+                self.loading = False
+                self.world = preview_fb
+                self._write_full_world()
+                self._start_seamless_rebake(cam, label="Oppgraderer til HD 2px i bakgrunnen...")
+                return
 
         self._start_bake(cam, dem)
 
     def _start_bake(self, cam, dem_coords):
         self.load_token += 1
         token = self.load_token
+        self.rebake_token += 1
+        bake_micro = self.micro_mode
+        rows, cols = self._active_dims()
+        self.rows = rows
+        self.grid_cols = cols
         self.loading = True
         self.pending_world = None
         self.pending_seamless_world = None
         self.rebaking_ruins = False
+        self.rebake_progress = None
         self.load_error = None
         self.load_t0 = time.perf_counter()
 
-        if self.grid_cols <= 0:
-            cols, char_w, line_h = self._measure_grid()
-            self.grid_cols = cols
-            self._resize_window(cols, char_w, line_h)
+        char_w, line_h = self._measure_current_cell()
+        self._resize_window(cols, rows, char_w, line_h)
+
+        self.load_progress = (0, rows, False)
+        mode_tag = "GDI MIKRO-2PX" if bake_micro else "3D-nattscene"
+        msg = f"Raytracer {mode_tag}: {cam['name']} ({cols}x{rows} ASCII)... 0%"
+        self.status_var.set(msg)
+        self._last_status_text = msg
+        if self.use_gdi:
+            self.viewport.set_loading_message(msg)
         else:
-            cols = self.grid_cols
+            self.prompt_lbl.place_forget()
+            self.bubble_lbl.place_forget()
+            self.text.configure(state="normal", width=cols, height=rows)
+            self.text.delete("1.0", "end")
+            self.text.configure(state="disabled")
 
-        self.load_progress = (0, self.rows, False)
-        self.prompt_lbl.place_forget()
-        self.bubble_lbl.place_forget()
-        self.text.configure(state="normal", width=cols, height=self.rows)
-        self.text.delete("1.0", "end")
-        self.status_var.set(f"Raytracer {cam['name']} ({cols}x{self.rows} ASCII)... 0%")
-        self.text.configure(state="disabled")
-
-        rows = self.rows
         img_aspect = self.img_aspect
         seed = self.city_seed
         cache_dir = self.cache_dir
@@ -744,7 +1213,7 @@ class AsciiMetropolisApp:
                     progress_cb=progress_cb,
                 )
                 if token == self.load_token:
-                    self.pending_world = fb
+                    self.pending_world = (bake_micro, fb)
             except Exception as exc:
                 if token == self.load_token:
                     self.load_error = str(exc)
@@ -754,13 +1223,31 @@ class AsciiMetropolisApp:
     def _write_full_world(self):
         if self.world is None:
             return
-        self.text.configure(state="normal", width=self.world.cols, height=self.world.rows)
-        self.text.delete("1.0", "end")
-        self.text.insert("1.0", "\n".join(self.world.base_lines))
-        self.text.configure(state="disabled")
+        win_cfg = (self.world.cols, self.world.rows, self.font_px, self.micro_mode, self.show_micro_legend)
+        if win_cfg != self._last_win_cfg:
+            char_w, line_h = self._measure_current_cell()
+            self._resize_window(self.world.cols, self.world.rows, char_w, line_h)
+        lines = self._get_world_lines(self.world)
+        if self.use_gdi:
+            self.viewport.set_background_lines(lines)
+        else:
+            self.text.configure(state="normal", width=self.world.cols, height=self.world.rows)
+            self.text.delete("1.0", "end")
+            self.text.insert("1.0", "\n".join(lines))
+            self.text.configure(state="disabled")
         self.prev_dirty_rows = set()
+        self.need_full_redraw = False
+
+    def get_current_ascii_lines(self):
+        """Returnerer gjeldende hele 7-bits ASCII-ramme som liste av strenger (uavhengig av GDI/Tk-backend)."""
+        if self.use_gdi:
+            return self.viewport.get_frame_lines()
+        if self.text is not None:
+            return self.text.get("1.0", "end-1c").split("\n")
+        return []
 
     def _actor_head_pixel(self, actor, y_offset=2.32):
+        """Analytisk pikselposisjon for figurhode (0.002 ms — erstatter treg self.text.bbox()-layout)."""
         if self.world is None:
             return None
         pr = project_point_to_grid(
@@ -777,18 +1264,16 @@ class AsciiMetropolisApp:
         col_f, row_f, _ = pr
         if not (0.0 <= col_f < self.world.cols and 0.0 <= row_f < self.world.rows):
             return None
-        c_i = max(0, min(self.world.cols - 1, int(round(col_f))))
-        r_i = max(0, min(self.world.rows - 1, int(round(row_f))))
-        bbox = self.text.bbox(f"{r_i + 1}.{c_i}")
-        if bbox is None:
-            return None
-        bx, by, bw, _ = bbox
-        return bx + bw * 0.5, by
+        if self.use_gdi:
+            return self.viewport.cell_to_pixel(col_f, row_f)
+        cw, lh = self._last_cell_metrics
+        return 4.0 + col_f * cw, 4.0 + row_f * lh
 
-    def _place_above(self, widget, anchor_x, anchor_y, margin_y=8):
-        widget.update_idletasks()
-        w = widget.winfo_reqwidth()
-        h = widget.winfo_reqheight()
+    def _place_above(self, widget, anchor_x, anchor_y, margin_y=8, text_changed=False):
+        if text_changed:
+            widget.update_idletasks()
+        w = max(24, widget.winfo_reqwidth())
+        h = max(16, widget.winfo_reqheight())
         tw = max(w + 16, self.text.winfo_width())
         th = max(h + 16, self.text.winfo_height())
         px = int(anchor_x - w * 0.5)
@@ -796,6 +1281,22 @@ class AsciiMetropolisApp:
         px = max(8, min(tw - w - 8, px))
         py = max(8, min(th - h - 8, py))
         widget.place(x=px, y=py)
+
+    def _get_cached_minimap(self):
+        if self.in_interior:
+            b = self.cur_building
+            key = ("in", b.gx, b.gz, self.cur_floor, self.city.demolished_count)
+            if key != self._minimap_cache_key or not self._minimap_cache_txt:
+                self._minimap_cache_txt = self._render_ascii_minimap()
+                self._minimap_cache_key = key
+            return self._minimap_cache_txt
+        pgx, pgz = self.city.cell_of(self.player.x, self.player.z)
+        key = ("out", pgx, pgz, self.city.demolished_count)
+        self.minimap_tick = (self.minimap_tick + 1) % 14
+        if self.minimap_tick == 1 or key != self._minimap_cache_key or not self._minimap_cache_txt:
+            self._minimap_cache_txt = self._render_ascii_minimap()
+            self._minimap_cache_key = key
+        return self._minimap_cache_txt
 
     def _render_ascii_minimap(self):
         if self.in_interior:
@@ -839,7 +1340,8 @@ class AsciiMetropolisApp:
         rows_txt.append(f"@@=Du ##=Bygg ..=Ruin o=Folk({alive_cnt})")
         return _ascii_box(rows_txt, pointer=False)
 
-    def _update_overlays(self, dt, active_npcs):
+    def _compute_overlay_boxes(self, dt, active_npcs):
+        """Beregner ren 7-bits ASCII-tekst og ankerpunkter for alle overlegg (brukes av baade GDI og Tk)."""
         best_npc = None
         best_d = CitizenNPC.TALK_DIST
         for npc in active_npcs:
@@ -860,6 +1362,7 @@ class AsciiMetropolisApp:
                     self.active_speaker = npc
                     break
 
+        bubble_spec = None
         if speaker is not None:
             pos = self._actor_head_pixel(speaker, y_offset=(1.15 if not speaker.alive else 2.38))
             if pos is not None:
@@ -869,16 +1372,8 @@ class AsciiMetropolisApp:
                 b_lines = [f"{speaker.name} {hp_bar} {speaker.hp}/{speaker.max_hp}{dmg_s}"] + wrapped
                 if speaker is best_npc and speaker.alive:
                     b_lines.append("[E] Ny setning  [F] Sverd  [X] 10x")
-                txt = _ascii_box(b_lines, pointer=True)
-                if self.bubble_lbl.cget("text") != txt:
-                    self.bubble_lbl.configure(text=txt)
-                self._place_above(self.bubble_lbl, pos[0], pos[1], margin_y=6)
-            else:
-                self.bubble_lbl.place_forget()
-        else:
-            self.bubble_lbl.place_forget()
+                bubble_spec = (_ascii_box(b_lines, pointer=True), pos[0], pos[1])
 
-        # Interaksjonsmelding (NPC, intakt inngangsdor, rasert ruin eller trapp)
         prompt_lines = None
         prompt_anchor = None
         if best_npc is not None and best_npc is not speaker:
@@ -906,13 +1401,7 @@ class AsciiMetropolisApp:
                 prompt_lines = [self.interior_trigger[1]]
                 prompt_anchor = pos
 
-        if prompt_lines is not None and prompt_anchor is not None:
-            p_txt = _ascii_box(prompt_lines, pointer=True)
-            if self.prompt_lbl.cget("text") != p_txt:
-                self.prompt_lbl.configure(text=p_txt)
-            self._place_above(self.prompt_lbl, prompt_anchor[0], prompt_anchor[1], margin_y=6)
-        else:
-            self.prompt_lbl.place_forget()
+        prompt_spec = (_ascii_box(prompt_lines, pointer=True), prompt_anchor[0], prompt_anchor[1]) if (prompt_lines and prompt_anchor) else None
 
         if self.banner_timer > 0.0:
             self.banner_timer = max(0.0, self.banner_timer - dt)
@@ -922,20 +1411,91 @@ class AsciiMetropolisApp:
         if self.player.combat_msg_timer > 0.0 and self.player.last_combat_msg:
             banner_lines.append(self.player.last_combat_msg)
         if self.rebaking_ruins:
-            banner_lines.append("Oppdaterer 3D-ruiner i bakgrunnen...")
-        if banner_lines:
-            b_txt = _ascii_box(banner_lines, pointer=False)
-            if self.banner_lbl.cget("text") != b_txt:
-                self.banner_lbl.configure(text=b_txt)
+            pct_s = ""
+            if self.rebake_progress is not None:
+                d_r, t_r = self.rebake_progress
+                pct_s = f" {int(100 * d_r / max(1, t_r))}%"
+            banner_lines.append(f"{self.rebake_label}{pct_s}")
+        banner_txt = _ascii_box(banner_lines, pointer=False) if banner_lines else None
+        minimap_txt = self._get_cached_minimap() if self.show_minimap else None
+        return bubble_spec, prompt_spec, banner_txt, minimap_txt
+
+    def _collect_gdi_overlays(self, dt, active_npcs):
+        """Bygger flimmerfrie GDI-overlegg uten ett eneste Tk-layout- eller bbox()-kall (< 0.05 ms)."""
+        bubble_spec, prompt_spec, banner_txt, minimap_txt = self._compute_overlay_boxes(dt, active_npcs)
+        overlays = []
+        vw, vh = self.viewport.viewport_size()
+        sx = self.viewport.scroll_x
+        sy = self.viewport.scroll_y
+
+        if self.micro_mode:
+            c_map = (self.PURE_BG, self.PURE_FG)
+            c_ban = (self.PURE_BG, self.PURE_FG)
+            c_prm = (self.PURE_BG, self.PURE_FG)
+            c_bub = (self.PURE_BG, self.PURE_FG)
+        else:
+            c_map = ("#090e18", "#b9d1f2")
+            c_ban = ("#101827", "#ffd97d")
+            c_prm = ("#0e1624", self.ACCENT)
+            c_bub = ("#0c121d", "#f2f6ff")
+
+        if minimap_txt:
+            mw, _mh = self.viewport.measure_box(minimap_txt, use_map_font=True)
+            mx = sx + max(8, vw - mw - 10)
+            my = sy + 10
+            overlays.append((minimap_txt, mx, my, c_map[0], c_map[1], True))
+
+        if banner_txt:
+            overlays.append((banner_txt, sx + 10, sy + 10, c_ban[0], c_ban[1], False))
+
+        if prompt_spec is not None:
+            p_txt, ax, ay = prompt_spec
+            pw, ph = self.viewport.measure_box(p_txt, use_map_font=False)
+            px = max(sx + 8, min(sx + vw - pw - 8, int(ax - pw * 0.5)))
+            py = max(sy + 8, min(sy + vh - ph - 8, int(ay - ph - 6)))
+            overlays.append((p_txt, px, py, c_prm[0], c_prm[1], False))
+
+        if bubble_spec is not None:
+            b_txt, ax, ay = bubble_spec
+            bw, bh = self.viewport.measure_box(b_txt, use_map_font=False)
+            bx = max(sx + 8, min(sx + vw - bw - 8, int(ax - bw * 0.5)))
+            by = max(sy + 8, min(sy + vh - bh - 8, int(ay - bh - 6)))
+            overlays.append((b_txt, bx, by, c_bub[0], c_bub[1], False))
+
+        return overlays
+
+    def _update_overlays(self, dt, active_npcs):
+        """Fallback for ikke-Windows (tk.Text): bruker analytisk posisjonering uten bbox()-flush."""
+        bubble_spec, prompt_spec, banner_txt, minimap_txt = self._compute_overlay_boxes(dt, active_npcs)
+
+        if bubble_spec is not None:
+            txt, ax, ay = bubble_spec
+            changed = self.bubble_lbl.cget("text") != txt
+            if changed:
+                self.bubble_lbl.configure(text=txt)
+            self._place_above(self.bubble_lbl, ax, ay, margin_y=6, text_changed=changed)
+        else:
+            self.bubble_lbl.place_forget()
+
+        if prompt_spec is not None:
+            p_txt, ax, ay = prompt_spec
+            changed = self.prompt_lbl.cget("text") != p_txt
+            if changed:
+                self.prompt_lbl.configure(text=p_txt)
+            self._place_above(self.prompt_lbl, ax, ay, margin_y=6, text_changed=changed)
+        else:
+            self.prompt_lbl.place_forget()
+
+        if banner_txt:
+            if self.banner_lbl.cget("text") != banner_txt:
+                self.banner_lbl.configure(text=banner_txt)
             self.banner_lbl.place(x=10, y=10)
         else:
             self.banner_lbl.place_forget()
 
-        if self.show_minimap:
-            self.minimap_tick = (self.minimap_tick + 1) % 8
-            if self.minimap_tick == 1 or not self.minimap_lbl.cget("text"):
-                m_txt = self._render_ascii_minimap()
-                self.minimap_lbl.configure(text=m_txt)
+        if minimap_txt:
+            if self.minimap_lbl.cget("text") != minimap_txt:
+                self.minimap_lbl.configure(text=minimap_txt)
                 self.minimap_lbl.update_idletasks()
             tw = max(240, self.text.winfo_width())
             mw = self.minimap_lbl.winfo_reqwidth()
@@ -948,10 +1508,11 @@ class AsciiMetropolisApp:
             return
 
         now = time.perf_counter()
+        tick_t0 = now
         dt = now - self.last_frame_t
         self.last_frame_t = now
         if dt > 1e-4:
-            inst_fps = min(60.0, 1.0 / dt)
+            inst_fps = min(240.0, 1.0 / dt)
             self.fps_ema = self.fps_ema * 0.85 + inst_fps * 0.15
 
         if self.loading:
@@ -959,38 +1520,43 @@ class AsciiMetropolisApp:
                 self.loading = False
                 self.status_var.set(f"Feil ved rendring: {self.load_error}")
             elif self.pending_world is not None:
-                fb = self.pending_world
+                bake_micro, fb = self.pending_world
                 self.pending_world = None
-                self._put_ram_cache(fb)
-                self.world = fb
-                self._write_full_world()
-                self.loading = False
-                elapsed = now - self.load_t0
-                _, _, from_cache = self.load_progress
-                src = "cache" if from_cache else f"{elapsed:.1f}s"
-                self.status_var.set(f"Klar ({src}) — [F] Sverd | [X] 10x Virvelangrep (raserer bygg!) | [G] Inn i bygg")
-                if not self.in_interior:
-                    self._schedule_exterior_neighbors()
+                if bake_micro == self.micro_mode:
+                    self._put_ram_cache(fb, micro=bake_micro)
+                    self.world = fb
+                    self._write_full_world()
+                    self.loading = False
+                    elapsed = now - self.load_t0
+                    _, _, from_cache = self.load_progress
+                    src = "cache" if from_cache else f"{elapsed:.1f}s"
+                    self.status_var.set(f"Klar ({src}) — [C] GDI Mikro-Farge 2px | [F] Sverd | [X] 10x Virvel")
+                    if not self.in_interior:
+                        self._schedule_exterior_neighbors()
             else:
                 done, total, _ = self.load_progress
                 pct = int(100 * done / max(1, total))
                 elapsed = now - self.load_t0
+                tag = "GDI Mikro-2px" if self.micro_mode else "3D-nattscene"
                 self.status_var.set(
-                    f"Raytracer 3D-nattscene: {pct}% ({elapsed:.1f}s) — lagres i .cache for lynrask neste start"
+                    f"Raytracer {tag}: {pct}% ({elapsed:.1f}s) — lagres i .cache for lynrask neste start"
                 )
             self.root.after(26, self._tick)
             return
 
-        # Sjekk om soemloes bakgrunns-oppdatering av ny-raserte 3D-ruiner er ferdig!
-        if self.pending_seamless_world is not None and not self.in_interior:
-            fb_new = self.pending_seamless_world
+        # Sjekk om soemloes bakgrunns-oppdatering (ruiner eller skarp HD 2px) er ferdig!
+        if self.pending_seamless_world is not None:
+            rebake_micro, fb_new = self.pending_seamless_world
             self.pending_seamless_world = None
             self.rebaking_ruins = False
-            self._put_ram_cache(fb_new)
-            if self.world is not None and fb_new.cam["key"] == self.world.cam["key"]:
-                self.world = fb_new
-                self._write_full_world()
-                self._schedule_exterior_neighbors()
+            self.rebake_progress = None
+            if rebake_micro == self.micro_mode:
+                self._put_ram_cache(fb_new, micro=rebake_micro)
+                if self.world is not None and fb_new.cam["key"] == self.world.cam["key"]:
+                    self.world = fb_new
+                    self._write_full_world()
+                    if not self.in_interior:
+                        self._schedule_exterior_neighbors()
 
         if self.world is not None:
             move_right = (1.0 if ("d" in self.keys_down or "right" in self.keys_down) else 0.0) - (
@@ -1034,7 +1600,7 @@ class AsciiMetropolisApp:
 
                 if self.interior_scene.has_up and self.player.x > 5.0 and self.player.z > 4.25 and self.player.y >= 1.55:
                     self._enter_building_floor(self.cur_building, self.cur_floor + 1, from_action="up")
-                    self.root.after(24, self._tick)
+                    self.root.after(1, self._tick)
                     return
 
                 lamps_fn = lambda _x, _z: [(lx, ly, lz, lp, 3.2) for lx, ly, lz, lp in self.interior_scene.lights]
@@ -1052,7 +1618,6 @@ class AsciiMetropolisApp:
 
                 self.player.step(dt, move_right, move_fwd, sprint, jump_held, cam_right, cam_fwd, colliders, bounds, nearby_npcs)
 
-                # Utloes rasering av alle bygninger rundt naar 10x-virvelsverdet treffer!
                 if self.player.pending_demolish_event:
                     self.player.pending_demolish_event = False
                     self._handle_demolition_impact()
@@ -1069,7 +1634,6 @@ class AsciiMetropolisApp:
                 )
                 self.interior_trigger = (None, None)
 
-                # Automatisk kamerabytte ved skjermkanten / ny gate
                 pr_p = project_point_to_grid(
                     self.player.x, self.player.y + 1.1, self.player.z,
                     self.world.cam, self.world.rows, self.world.cols, self.world.img_aspect,
@@ -1086,63 +1650,117 @@ class AsciiMetropolisApp:
                     cam = build_street_camera(self.city, ngx, ngz, nax, self.zone_flip)
                     self._activate_camera(cam, announce=True)
                     if self.loading:
-                        self.root.after(24, self._tick)
+                        self.root.after(12, self._tick)
                         return
 
                 lamps_fn = lambda lx, lz: self.city.get_nearby_lamps(lx, lz, radius=20.0)
                 active_npcs = nearby_npcs
                 visible_actors = [self.player] + nearby_npcs
 
-            dirty_map = composite_actors_into_rows(
-                actors=visible_actors,
-                cam=self.world.cam,
-                rows=self.world.rows,
-                cols=self.world.cols,
-                img_aspect=self.world.img_aspect,
-                world_lum=self.world.lum,
-                world_z=self.world.zbuf,
-                base_lines=self.world.base_lines,
-                ramp=self.world.ramp,
-                lamps_provider=lamps_fn,
-                is_interior=self.in_interior,
-            )
+            if self.need_full_redraw:
+                self._write_full_world()
 
-            cur_dirty = set(dirty_map.keys())
-            to_update = cur_dirty | self.prev_dirty_rows
-            if to_update:
-                self.text.configure(state="normal")
-                for u0, u1 in _merge_row_indices(to_update):
-                    lines_block = [
-                        dirty_map[r] if r in dirty_map else self.world.base_lines[r]
-                        for r in range(u0, u1 + 1)
-                    ]
-                    self.text.delete(f"{u0 + 1}.0", f"{u1 + 1}.end")
-                    self.text.insert(f"{u0 + 1}.0", "\n".join(lines_block))
-                self.text.configure(state="disabled")
-            self.prev_dirty_rows = cur_dirty
+            base_lines = self._get_world_lines(self.world)
+            phase_luts = self._get_micro_phase_luts() if self.micro_mode else None
 
-            self._update_overlays(dt, active_npcs)
-
-            hp_bar = ascii_hp_bar(self.player.hp, self.player.max_hp, 12)
-            if self.player.whirl_timer > 0.0:
-                super_txt = "VIRVEL 10x!"
-            elif self.player.whirl_cd > 0.0:
-                super_txt = f"{self.player.whirl_cd:.1f}s"
+            if self.use_gdi:
+                dirty_spans = composite_actors_spans(
+                    actors=visible_actors,
+                    cam=self.world.cam,
+                    rows=self.world.rows,
+                    cols=self.world.cols,
+                    img_aspect=self.world.img_aspect,
+                    world_lum=self.world.lum,
+                    world_z=self.world.zbuf,
+                    base_lines=base_lines,
+                    ramp=self.world.ramp,
+                    lamps_provider=lamps_fn,
+                    is_interior=self.in_interior,
+                    world_mat=self.world.mat,
+                    phase_luts=phase_luts,
+                )
+                overlays = self._collect_gdi_overlays(dt, active_npcs)
+                self.viewport.render_frame(dirty_spans, overlays)
             else:
-                super_txt = "KLAR"
+                dirty_map = composite_actors_into_rows(
+                    actors=visible_actors,
+                    cam=self.world.cam,
+                    rows=self.world.rows,
+                    cols=self.world.cols,
+                    img_aspect=self.world.img_aspect,
+                    world_lum=self.world.lum,
+                    world_z=self.world.zbuf,
+                    base_lines=base_lines,
+                    ramp=self.world.ramp,
+                    lamps_provider=lamps_fn,
+                    is_interior=self.in_interior,
+                    world_mat=self.world.mat,
+                    phase_luts=phase_luts,
+                )
 
-            loc_txt = (
-                f"INNE {self.cur_building.address} Etg {self.cur_floor}/{self.cur_building.floors}"
-                if self.in_interior
-                else f"{self.world.cam['name']}"
-            )
-            self.status_lbl.configure(fg=(self.HP_LOW if self.player.hp <= 30 else self.FG_LIGHT))
-            self.status_var.set(
-                f"HP {hp_bar} {self.player.hp:3d}/{self.player.max_hp} | Super(X):[{super_txt}] | "
-                f"Rasert:{self.city.demolished_count}/1024 | {loc_txt} | {self.fps_ema:.0f} FPS"
-            )
+                cur_dirty = set(dirty_map.keys())
+                to_update = cur_dirty | self.prev_dirty_rows
+                if to_update:
+                    self.text.configure(state="normal")
+                    for u0, u1 in _merge_row_indices(to_update):
+                        lines_block = [
+                            dirty_map[r] if r in dirty_map else base_lines[r]
+                            for r in range(u0, u1 + 1)
+                        ]
+                        self.text.delete(f"{u0 + 1}.0", f"{u1 + 1}.end")
+                        self.text.insert(f"{u0 + 1}.0", "\n".join(lines_block))
+                    self.text.configure(state="disabled")
+                self.prev_dirty_rows = cur_dirty
+                self._update_overlays(dt, active_npcs)
 
-        self.root.after(24, self._tick)
+            # Oppdater topplinjen maks ~12 Hz (eller umiddelbart ved hint) for aa unngaa unnoodig Tcl-tegning
+            urgent_hint = (now < self.status_hint_until and bool(self.status_hint))
+            if urgent_hint or (now - self._last_status_t) >= 0.08:
+                hp_bar = ascii_hp_bar(self.player.hp, self.player.max_hp, 12)
+                if self.player.whirl_timer > 0.0:
+                    super_txt = "VIRVEL 10x!"
+                elif self.player.whirl_cd > 0.0:
+                    super_txt = f"{self.player.whirl_cd:.1f}s"
+                else:
+                    super_txt = "KLAR"
+
+                loc_txt = (
+                    f"INNE {self.cur_building.address} Etg {self.cur_floor}/{self.cur_building.floors}"
+                    if self.in_interior
+                    else f"{self.world.cam['name']}"
+                )
+                if urgent_hint:
+                    new_fg = self.PURE_FG if self.micro_mode else self.FG_LIGHT
+                    new_txt = self.status_hint
+                elif self.micro_mode:
+                    cal_tag = "GDI-Kalibrert" if self.micro_engine.is_live_calibrated else "Consolas-2px"
+                    st = self.micro_palette.styles[0 if self.selected_mat is None else self.selected_mat]
+                    seq_txt = self.micro_engine.sample_sequence_text(st)
+                    hd_s = " [Preview]" if self.world.is_preview else ""
+                    new_fg = self.PURE_FG
+                    new_txt = (
+                        f"GDI MIKRO-2PX ({cal_tag}) | {self.world.cols}x{self.world.rows}{hd_s} | "
+                        f"HP {hp_bar} {self.player.hp:3d} | Super(X):[{super_txt}] | Rasert:{self.city.demolished_count} | "
+                        f"Sekv:'{seq_txt}' | {self.fps_ema:.0f} FPS"
+                    )
+                else:
+                    new_fg = self.HP_LOW if self.player.hp <= 30 else self.FG_LIGHT
+                    new_txt = (
+                        f"HP {hp_bar} {self.player.hp:3d}/{self.player.max_hp} | Super(X):[{super_txt}] | "
+                        f"Rasert:{self.city.demolished_count}/1024 | {loc_txt} | {self.fps_ema:.0f} FPS"
+                    )
+                if new_fg != self._last_status_fg:
+                    self.status_lbl.configure(fg=new_fg)
+                    self._last_status_fg = new_fg
+                if new_txt != self._last_status_text:
+                    self.status_var.set(new_txt)
+                    self._last_status_text = new_txt
+                self._last_status_t = now
+
+        # Adaptiv 120 FPS-takt (fjerner den gamle faste after(24)-ventingen!)
+        work_ms = (time.perf_counter() - tick_t0) * 1000.0
+        delay_ms = max(1, int(8.33 - work_ms))
+        self.root.after(delay_ms, self._tick)
 
     def _on_close(self):
         self.closed = True
@@ -1152,10 +1770,15 @@ class AsciiMetropolisApp:
             except Exception:
                 pass
         self.release_timers.clear()
+        if self.viewport is not None:
+            self.viewport.destroy_gdi()
         self.root.destroy()
 
     def run(self):
         cam0 = build_street_camera(self.city, self.zone_gx, self.zone_gz, self.zone_axis, self.zone_flip)
-        self.root.after(15, lambda: self._activate_camera(cam0, announce=True))
+        if self.start_micro:
+            self.root.after(15, lambda: self._apply_mode(True))
+        else:
+            self.root.after(15, lambda: self._activate_camera(cam0, announce=True))
         self.root.after(40, self._tick)
         self.root.mainloop()

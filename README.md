@@ -19,28 +19,45 @@ Et rent Python 3-prosjekt (kun standardbiblioteket + `tkinter`) der **alt** er r
 * **Kan ikke gå inn i raserte bygninger:** Når en bygning er rasert, blokkeres inngangen av ruiner og `G`/`E` nekter inngang med tydelig ASCII-melding (`RUIN: <Adresse> er rasert - kan ikke gaa inn`). Utløser du virvelangrepet **inne i** en bygning, sprenges bygningen innenfra, du kastes ut på gaten og kan ikke gå inn igjen.
 * **Bykart & kollisjon oppdateres dynamisk:** Raserte bygninger vises som `..` på ASCII-kartet (`M`) med teller `Rasert: N/1024`, og du kan klatre/hoppe opp på ruinhaugene. Trykk `R` for å gjenoppbygge hele byen.
 
+## Nytt: GDI ClearType Mikro-Farge 2px modus (`C` / `--micro`)
+
+* **100 % ren svart-hvitt 7-bits ASCII (`#000000` / `#ffffff`, null blinking):** Trykk `C` (eller klikk `[C] GDI Mikro-2px` oppe til høyre) for å bytte til en egen GDI-kalibrert 2 px modus der programmet måler den faktiske Windows ClearType subpiksel-responsen til alle 95 7-bits ASCII-tegn og beregner optimale 4-tegns, 2-tegns og 1-tegns sekvenser i et 2×2 sjakkbrettmønster.
+* **Beholder full skjermstørrelse:** Skriften zoomes ut til `2 px`, mens rutenettet automatisk skaleres opp (f.eks. `1005×200` i stedet for `504×150`) slik at lerretet beholder nøyaktig samme pikselstørrelse (`1005×600 px` mot `1008×600 px`). Første overgang viser umiddelbar forhåndsvisning mens skarp HD-raytracing fullføres i bakgrunnen og lagres i `.cache`.
+* **8 egne storbymaterialer (ute, inne, NPC-er, 10x virvelsverd & ruiner):** Midnattsblå stjernehimmel, mørk asfalt/fortau, varme tegl-/steinbygninger, gyldne opplyste vinduer og gatelykter, grønne plantekasser/tepper, rødglødende 3D-ruiner/glør, lilla innbyggere og cyan spiller + 10x virvelsverd. Alle kan justeres live per materiale eller for hele skjermen (`Tab` → `ALLE` + `0–7`).
+
 ## Kjøring
 
-Pakk ut `ascii_metropolis-v2.zip` og kjør fra mappen `ascii_metropolis`:
+Kjør fra mappen `ascii_metropolis`:
 
 ```bash
 python3 main.py
+```
+
+Start direkte i **GDI Mikro-Farge 2px modus**:
+
+```bash
+python3 main.py --micro
 ```
 
 På Windows PowerShell:
 
 ```powershell
 .\run.ps1
+.\run.ps1 --micro
 ```
 
 Valgfrie flagg:
-* Enda mindre skrift og høyere detaljnivå: `python3 main.py --font-size 2 --rows 200`
+* Enda mindre skrift og høyere detaljnivå i normal modus: `python3 main.py --font-size 2 --rows 200`
 * Annet by-seed: `python3 main.py --seed 9999`
 
 ## Kontroller
 
 | Tast | Handling |
 | :--- | :--- |
+| **`C`** | **Slå av/på GDI ClearType Mikro-Farge 2px modus (100 % S/H ASCII, full skjermstørrelse)** |
+| `Tab` / `0`–`7` | *(I Mikro-2px)* Velg materiale (`Himmel`..`Spiller` eller `ALLE`) / sett målfarge (`0`: Nøytral S/H .. `7`: Lilla) |
+| `B` / `N` / `U` / `I` | *(I Mikro-2px)* Bytt sekvensstrategi (5 stk.) / juster fargestyrke (`0–100 %`) |
+| `L` / `,` `.` / `T` / `P` | *(I Mikro-2px)* Radtetthet / kolonnefase / vis 2 px fargeoversikt / tilbakestill standard |
 | `W` `A` `S` `D` / piltaster | Gå fritt i hele storbyen og inne i bygningene |
 | `Mellomrom` (`Space`) | Hopp |
 | `Shift` | Løp |
@@ -50,5 +67,5 @@ Valgfrie flagg:
 | `G` | Gå inn i intakt bygning / opp eller ned trapper / ut på gaten |
 | `Q` | Snu kameraretningen langs gaten |
 | `M` | Vis / skjul rent ASCII-bykart (`@@`=Du, `##`=Bygg, `..`=Ruin, `o`=Folk) |
-| `+` / `-` / `0` | Juster mikroskopisk skriftstørrelse (`2 px` – `12 px`) |
+| `+` / `-` / `0` | Juster mikroskopisk skriftstørrelse (`2 px` – `12 px` i normal modus) |
 | `R` / `Esc` | Gjenoppbygg alle 1 024 bygninger + full HP / avslutt |

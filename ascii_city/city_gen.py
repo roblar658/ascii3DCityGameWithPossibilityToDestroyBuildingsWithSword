@@ -191,6 +191,12 @@ class CityGrid:
             for gz in range(GRID_N)
         ]
         self.demolished_coords = set()
+        self._collider_cache = {}
+        self._lamp_cell_cache = {}
+
+    def _invalidate_caches(self):
+        self._collider_cache.clear()
+        self._lamp_cell_cache.clear()
 
     @property
     def building_count(self):
@@ -216,6 +222,7 @@ class CityGrid:
             return False
         b.demolished = True
         self.demolished_coords.add((gx, gz))
+        self._invalidate_caches()
         return True
 
     def demolish_buildings_in_radius(self, px, pz, radius=16.5):
@@ -232,6 +239,8 @@ class CityGrid:
                     b.demolished = True
                     self.demolished_coords.add((b.gx, b.gz))
                     newly_demolished.append(b)
+        if newly_demolished:
+            self._invalidate_caches()
         return newly_demolished
 
     def reset_demolitions(self):
@@ -240,6 +249,7 @@ class CityGrid:
             if b is not None:
                 b.demolished = False
         self.demolished_coords.clear()
+        self._invalidate_caches()
 
     def apply_demolished_set(self, coords):
         """Synkroniserer raseringstilstand i arbeiderprosesser (O(|diff|))."""
@@ -255,6 +265,8 @@ class CityGrid:
             if b is not None:
                 b.demolished = True
         self.demolished_coords = target
+        if to_restore or to_demolish:
+            self._invalidate_caches()
 
     def visible_demolished_tuple(self, cam_origin, max_dist=165.0):
         """Returnerer sortert tuppel av raserte (gx, gz) innenfor kameraets synsvidde."""
@@ -313,8 +325,12 @@ class CityGrid:
         return best_b
 
     def get_local_colliders(self, x, z):
-        """O(1) kollisjonsbokser fra naerliggende 3x3 kvartaler (bytter automatisk til ruiner ved rasering)."""
-        gx, gz = self.cell_of(x, z)
+        """O(1) kollisjonsbokser fra naerliggende 3x3 kvartaler (cached per kvartal, ugyldiggjoeres ved rasering)."""
+        key = self.cell_of(x, z)
+        cached = self._collider_cache.get(key)
+        if cached is not None:
+            return cached
+        gx, gz = key
         boxes = []
         for dz in (-1, 0, 1):
             for dx in (-1, 0, 1):
@@ -333,24 +349,31 @@ class CityGrid:
                         boxes.append(pr[:6])
                     for lx, lz in b.lamps:
                         boxes.append((lx - 0.22, 0.0, lz - 0.22, lx + 0.22, 4.9, lz + 0.22))
-        return boxes
+        res = tuple(boxes)
+        self._collider_cache[key] = res
+        return res
 
     def get_nearby_lamps(self, x, z, radius=24.0):
-        """Henter gatelykter og portlykter i naerheten (raserte bygg har svak glod i stedet for lykter)."""
-        gx, gz = self.cell_of(x, z)
-        out = []
-        for dz in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                b = self.get_building(gx + dx, gz + dz)
-                if b is None:
-                    continue
-                if b.demolished:
-                    if abs(b.cx - x) <= radius and abs(b.cz - z) <= radius:
-                        out.append((b.cx, SIDEWALK_Y + 1.8, b.cz, 12.0, 6.0))
-                    continue
-                for lx, lz in b.lamps:
-                    if abs(lx - x) <= radius and abs(lz - z) <= radius:
-                        out.append((lx, 4.45, lz, 26.0, 7.5))
-                if abs(b.door_x - x) <= radius and abs(b.door_z - z) <= radius:
-                    out.append((b.door_x, 3.35, b.door_z - 0.35, 11.0, 4.0))
-        return out
+        """Henter gatelykter og portlykter i naerheten (cached per 3x3 kvartal, raserte bygg har svak glod)."""
+        key = self.cell_of(x, z)
+        cell_lamps = self._lamp_cell_cache.get(key)
+        if cell_lamps is None:
+            gx, gz = key
+            raw = []
+            for dz in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    b = self.get_building(gx + dx, gz + dz)
+                    if b is None:
+                        continue
+                    if b.demolished:
+                        raw.append((b.cx, SIDEWALK_Y + 1.8, b.cz, 12.0, 6.0))
+                        continue
+                    for lx, lz in b.lamps:
+                        raw.append((lx, 4.45, lz, 26.0, 7.5))
+                    raw.append((b.door_x, 3.35, b.door_z - 0.35, 11.0, 4.0))
+            cell_lamps = tuple(raw)
+            self._lamp_cell_cache[key] = cell_lamps
+        return [
+            lamp for lamp in cell_lamps
+            if abs(lamp[0] - x) <= radius and abs(lamp[2] - z) <= radius
+        ]

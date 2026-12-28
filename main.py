@@ -26,6 +26,7 @@ def main():
     seed = _get_arg(args, "--seed", 2026, int)
     use_cache = "--no-cache" not in args
     use_mp = "--single-thread" not in args
+    start_micro = "--micro" in args or "--micro-color" in args or "--gdi" in args
 
     app = AsciiMetropolisApp(
         rows=rows,
@@ -33,6 +34,7 @@ def main():
         city_seed=seed,
         use_cache=use_cache,
         use_multiprocessing=use_mp,
+        start_micro=start_micro,
     )
     app.run()
 
